@@ -78,6 +78,14 @@ public final class SpsColorPatcher {
      *         failed/not needed
      */
     public ByteBuffer patchSpsNalColorToBt709(ByteBuffer spsData, boolean isHevc) {
+        return patchSpsNalColor(spsData, isHevc, 1, 1, 1);
+    }
+
+    /**
+     * [[topic:hdr-hlg10]] Same as {@link #patchSpsNalColorToBt709} with explicit ISO/IEC 23091-2
+     * values — HDR (HLG10) writes 9 / 18 / 9 (BT.2020, ARIB STD-B67, BT.2020 NCL).
+     */
+    public ByteBuffer patchSpsNalColor(ByteBuffer spsData, boolean isHevc, int primaries, int transfer, int matrix) {
         if (spsData == null || spsData.remaining() < 4)
             return spsData;
         byte[] data = new byte[spsData.remaining()];
@@ -86,15 +94,15 @@ public final class SpsColorPatcher {
         spsData.position(savedPos);
 
         return isHevc
-                ? patchH265(data)
-                : patchH264(data);
+                ? patchH265(data, primaries, transfer, matrix)
+                : patchH264(data, primaries, transfer, matrix);
     }
 
     // -------------------------------------------------------------------------
     // H.264 SPS patcher
     // -------------------------------------------------------------------------
 
-    private ByteBuffer patchH264(byte[] data) {
+    private ByteBuffer patchH264(byte[] data, int primaries, int transfer, int matrix) {
         // Find SPS NAL unit (NAL type 7)
         int spsStart = -1;
         for (int i = 0; i < data.length; i++) {
@@ -174,10 +182,10 @@ public final class SpsColorPatcher {
             if (br.readBits(1) != 0) { // video_signal_type_present_flag
                 br.skipBits(4); // video_format + full_range
                 if (br.readBits(1) != 0) { // colour_description_present_flag
-                    br.writeBits(1, 8); // colour_primaries = BT.709
-                    br.writeBits(1, 8); // transfer_characteristics = BT.709
-                    br.writeBits(1, 8); // matrix_coefficients = BT.709
-                    Log.d(TAG, "H.264 SPS colour patched → BT.709 at bit " + br.getBitPos());
+                    br.writeBits(primaries, 8); // colour_primaries
+                    br.writeBits(transfer, 8); // transfer_characteristics
+                    br.writeBits(matrix, 8); // matrix_coefficients
+                    Log.d(TAG, "H.264 SPS colour patched → " + primaries + "/" + transfer + "/" + matrix + " at bit " + br.getBitPos());
                     return ByteBuffer.wrap(patched);
                 }
                 Log.w(TAG, "H.264 colour_description_present_flag=0");
@@ -194,7 +202,7 @@ public final class SpsColorPatcher {
     // H.265 SPS patcher
     // -------------------------------------------------------------------------
 
-    private ByteBuffer patchH265(byte[] data) {
+    private ByteBuffer patchH265(byte[] data, int primaries, int transfer, int matrix) {
         // Find H.265 SPS NAL unit (nal_unit_type = 33, 2-byte HEVC NAL header)
         int spsStart = -1;
         for (int i = 0; i < data.length - 1; i++) {
@@ -293,10 +301,10 @@ public final class SpsColorPatcher {
             if (br.readBits(1) != 0) { // video_signal_type_present_flag
                 br.skipBits(4);
                 if (br.readBits(1) != 0) { // colour_description_present_flag
-                    br.writeBits(1, 8);
-                    br.writeBits(1, 8);
-                    br.writeBits(1, 8);
-                    Log.d(TAG, "H.265 SPS colour patched → BT.709 at bit " + br.getBitPos());
+                    br.writeBits(primaries, 8);
+                    br.writeBits(transfer, 8);
+                    br.writeBits(matrix, 8);
+                    Log.d(TAG, "H.265 SPS colour patched → " + primaries + "/" + transfer + "/" + matrix + " at bit " + br.getBitPos());
                     return ByteBuffer.wrap(patched);
                 }
                 Log.w(TAG, "H.265 colour_description_present_flag=0");

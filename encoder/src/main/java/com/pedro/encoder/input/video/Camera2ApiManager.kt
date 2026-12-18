@@ -154,11 +154,54 @@ class Camera2ApiManager(context: Context) : CameraDevice.StateCallback() {
         isPrepared = true
     }
 
+    // [[topic:hdr-hlg10]] Direct outputs: when non-empty the session targets THESE surfaces (e.g. a
+    // MediaCodec input surface + a preview surface) instead of [surfaceEncoder], each configured
+    // with [dynamicRangeProfile] (API 33+). This is how 10-bit HLG frames reach the encoder without
+    // the 8-bit GL chain. The ImageReader (frame capture / face detection) is not attached in this
+    // mode: a YUV_420_888 reader is 8-bit STANDARD and may make the HLG10 session unconfigurable.
+    private var directSurfaces: List<Surface> = emptyList()
+    private var dynamicRangeProfile: Long? = null
+
+    /** The dynamic-range profile of the current direct session, null when not in direct mode. */
+    val directDynamicRangeProfile: Long? get() = dynamicRangeProfile
+
+    /**
+     * [[topic:hdr-hlg10]] Prepare a session that renders straight into [surfaces] (no SurfaceTexture,
+     * no GL). [dynamicRangeProfile] is a `DynamicRangeProfiles` constant (e.g. HLG10) applied to every
+     * output on API 33+, or null for STANDARD. Open the camera afterwards as usual.
+     */
+    fun prepareCameraDirect(surfaces: List<Surface>, fps: Int, dynamicRangeProfile: Long?) {
+        require(surfaces.isNotEmpty()) { "prepareCameraDirect needs at least one surface" }
+        this.directSurfaces = surfaces.toList()
+        this.dynamicRangeProfile = dynamicRangeProfile
+        this.surfaceEncoder = surfaces.first()
+        this.fps = fps
+        isPrepared = true
+    }
+
+    /** Does the camera that [facing] selects advertise [profile] (a `DynamicRangeProfiles` constant)? */
+    fun isDynamicRangeProfileSupported(profile: Long, facing: Facing = this.facing): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
+        return try {
+            val id = getCameraIdForFacing(facing)
+            val profiles = cameraManager.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
+            profiles?.supportedProfiles?.contains(profile) == true
+        } catch (e: Exception) {
+            Log.e(TAG, "Error", e)
+            false
+        }
+    }
+
     private fun startPreview(cameraDevice: CameraDevice) {
         try {
             val listSurfaces = mutableListOf<Surface>()
-            listSurfaces.add(surfaceEncoder)
-            imageReader?.let { listSurfaces.add(it.surface) }
+            if (directSurfaces.isNotEmpty()) {
+                listSurfaces.addAll(directSurfaces)
+            } else {
+                listSurfaces.add(surfaceEncoder)
+                imageReader?.let { listSurfaces.add(it.surface) }
+            }
             val captureRequest = drawSurface(cameraDevice, listSurfaces)
             createCaptureSession(
                 cameraDevice,
@@ -953,6 +996,8 @@ class Camera2ApiManager(context: Context) : CameraDevice.StateCallback() {
         if (resetSurface) {
             surfaceEncoder = Surface(SurfaceTexture(-1).apply { release() })
             builderInputSurface = null
+            directSurfaces = emptyList()
+            dynamicRangeProfile = null
         }
         isPrepared = false
         isRunning = false
@@ -1063,6 +1108,11 @@ class Camera2ApiManager(context: Context) : CameraDevice.StateCallback() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val configurations = surfaces.map { OutputConfiguration(it) }
             configurations.forEach { it.setPhysicalCameraId(physicalCameraId) }
+            // [[topic:hdr-hlg10]] 10-bit outputs for the direct (HDR) session.
+            val profile = dynamicRangeProfile
+            if (profile != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                configurations.forEach { it.dynamicRangeProfile = profile }
+            }
             val config = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
                 configurations,

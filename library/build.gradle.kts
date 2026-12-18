@@ -47,4 +47,5 @@ dependencies {
   api(project(":udp"))
   api(project(":whip"))
   api(project(":common"))
+  testImplementation(libs.junit)
 }

@@ -17,6 +17,8 @@
 package com.pedro.encoder.input.sources.video
 
 import android.content.Context
+import android.hardware.camera2.params.DynamicRangeProfiles
+import android.view.Surface
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -53,8 +55,37 @@ class Camera2Source(context: Context): VideoSource() {
     return true
   }
 
+  // [[topic:hdr-hlg10]] Non-empty while the source renders straight into these surfaces (HDR).
+  private var directSurfaces: List<Surface> = emptyList()
+  private var directProfile: Long? = null
+
+  /**
+   * [[topic:hdr-hlg10]] Render the camera straight into [surfaces] (a MediaCodec input surface and/or
+   * a preview surface) with [dynamicRangeProfile] (`DynamicRangeProfiles.HLG10` for HDR, API 33+),
+   * bypassing the SurfaceTexture/GL path. Re-opens the camera (a short gap) whenever the set of
+   * surfaces changes. Each surface's buffer size must be a camera-supported output size. An empty
+   * list stops the camera.
+   */
+  fun startDirect(surfaces: List<Surface>, dynamicRangeProfile: Long?) {
+    if (isRunning()) camera.closeCamera(true)
+    directSurfaces = surfaces.toList()
+    directProfile = dynamicRangeProfile
+    if (surfaces.isEmpty()) return
+    camera.prepareCameraDirect(surfaces, fps, dynamicRangeProfile)
+    camera.openCameraFacing(facing)
+  }
+
+  /** True while [startDirect] surfaces are in use. */
+  fun isDirect(): Boolean = directSurfaces.isNotEmpty()
+
+  /** Does the camera for [facing] advertise HLG10 capture (API 33+)? */
+  fun isHlg10Supported(facing: CameraHelper.Facing = this.facing): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+      camera.isDynamicRangeProfileSupported(DynamicRangeProfiles.HLG10, facing)
+
   override fun start(surfaceTexture: SurfaceTexture) {
     this.surfaceTexture = surfaceTexture
+    if (isDirect()) return
     if (!isRunning()) {
       surfaceTexture.setDefaultBufferSize(width, height)
       camera.prepareCamera(surfaceTexture, width, height, fps, facing)
@@ -64,6 +95,8 @@ class Camera2Source(context: Context): VideoSource() {
 
   override fun stop() {
     if (isRunning()) camera.closeCamera()
+    directSurfaces = emptyList()
+    directProfile = null
   }
 
   override fun release() {}
@@ -99,6 +132,10 @@ class Camera2Source(context: Context): VideoSource() {
       CameraHelper.Facing.BACK
     }
     if (isRunning()) {
+      if (isDirect()) {
+        startDirect(directSurfaces, directProfile)
+        return
+      }
       stop()
       surfaceTexture?.let {
         start(it)

@@ -37,6 +37,7 @@ import com.pedro.encoder.input.video.FpsLimiter;
 import com.pedro.encoder.input.video.GetCameraData;
 import com.pedro.encoder.utils.CodecUtil;
 import com.pedro.encoder.utils.SpsColorPatcher;
+import com.pedro.encoder.utils.VideoColorPlan;
 import com.pedro.encoder.utils.yuv.YUVUtil;
 
 import java.nio.ByteBuffer;
@@ -80,6 +81,9 @@ public class VideoEncoder extends BaseEncoder implements GetCameraData {
   private int level = -1;
   private final SpsColorPatcher spsColorPatcher = new SpsColorPatcher();
   private boolean forceBt709Color = false;
+  // [[topic:hdr-hlg10]] HDR (HLG10) encode: BT.2020/HLG/limited keys, HEVC Main10, SPS colour 9/18/9.
+  private boolean hdrHlg10 = false;
+  private VideoColorPlan colorPlan = null;
 
   public VideoEncoder(GetVideoData getVideoData) {
     this.getVideoData = getVideoData;
@@ -167,21 +171,23 @@ public class VideoEncoder extends BaseEncoder implements GetCameraData {
       // Removed because this is ignored by most encoders, producing different results on different devices
       //  videoFormat.setInteger(MediaFormat.KEY_ROTATION, rotation);
 
-      if (this.profile > 0) {
+      colorPlan = VideoColorPlan.forEncode(type, this.profile, forceBt709Color, hdrHlg10);
+      int configuredProfile = colorPlan.getProfile();
+      if (configuredProfile > 0) {
         // MediaFormat.KEY_PROFILE, API > 21
-        videoFormat.setInteger("profile", this.profile);
+        videoFormat.setInteger("profile", configuredProfile);
       }
       if (this.level > 0) {
         // MediaFormat.KEY_LEVEL, API > 23
         videoFormat.setInteger("level", this.level);
       }
-      // Set BT.709 color metadata so the encoder embeds correct VUI in the SPS NAL unit.
-      // Without this, devices default to smpte170m/bt470bg which ffprobe/players read incorrectly.
-      // KEY_COLOR_STANDARD / KEY_COLOR_TRANSFER / KEY_COLOR_RANGE added in API 24.
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && forceBt709Color) {
-        videoFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);  // primaries + matrix = BT.709
-        videoFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO); // transfer = BT.709 (gamma)
-        videoFormat.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);        // TV range (16-235)
+      // Colour metadata so the encoder embeds the right VUI in the SPS NAL unit (KEY_COLOR_* are
+      // API 24). SDR with forceBt709Color: BT.709 (without it devices default to smpte170m/bt470bg,
+      // which ffprobe/players read incorrectly). HDR: BT.2020 / HLG / limited — never BT.709.
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && colorPlan.getColorStandard() != null) {
+        videoFormat.setInteger(MediaFormat.KEY_COLOR_STANDARD, colorPlan.getColorStandard());
+        videoFormat.setInteger(MediaFormat.KEY_COLOR_TRANSFER, colorPlan.getColorTransfer());
+        videoFormat.setInteger(MediaFormat.KEY_COLOR_RANGE, colorPlan.getColorRange());
       }
       setCallback();
       codec.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
@@ -358,6 +364,28 @@ public class VideoEncoder extends BaseEncoder implements GetCameraData {
     this.forceBt709Color = enabled;
   }
 
+  /**
+   * [[topic:hdr-hlg10]] Opt-in HDR: HLG10 in HEVC Main10 (BT.2020 / HLG / limited range). HEVC only
+   * (prepare fails otherwise). Only the colour signalling and profile — the frames fed to the
+   * input surface must already be 10-bit HLG (StreamBase does that with a direct Camera2 → codec
+   * surface path; the 8-bit GL path cannot). Must be called before prepareVideoEncoder.
+   */
+  public void setHdrHlg10(boolean enabled) {
+    if (prepared) throw new IllegalStateException("Encoder already prepared, this must be called before prepareVideo");
+    this.hdrHlg10 = enabled;
+  }
+
+  public boolean isHdrHlg10() {
+    return hdrHlg10;
+  }
+
+  /** The SPS with the plan's colour written into the VUI, or as the encoder wrote it. */
+  private ByteBuffer patchSpsColour(ByteBuffer sps, boolean isHevc) {
+    int[] colour = colorPlan == null ? null : colorPlan.getSpsColour();
+    if (colour == null) return sps;
+    return spsColorPatcher.patchSpsNalColor(sps, isHevc, colour[0], colour[1], colour[2]);
+  }
+
   @Override
   public void inputYUVData(@NonNull Frame frame) {
     if (running && !queue.offer(frame)) {
@@ -380,7 +408,7 @@ public class VideoEncoder extends BaseEncoder implements GetCameraData {
       ByteBuffer bufferInfo = mediaFormat.getByteBuffer("csd-0");
       if (bufferInfo != null) {
         List<ByteBuffer> byteBufferList = VideoEncoderHelper.extractVpsSpsPpsFromH265(bufferInfo.duplicate());
-        oldSps = forceBt709Color ? spsColorPatcher.patchSpsNalColorToBt709(byteBufferList.get(1), true) : byteBufferList.get(1);
+        oldSps = patchSpsColour(byteBufferList.get(1), true);
         oldPps = byteBufferList.get(2);
         oldVps = byteBufferList.get(0);
         getVideoData.onVideoInfo(oldSps, oldPps, oldVps);
@@ -391,7 +419,7 @@ public class VideoEncoder extends BaseEncoder implements GetCameraData {
       ByteBuffer sps = mediaFormat.getByteBuffer("csd-0");
       ByteBuffer pps = mediaFormat.getByteBuffer("csd-1");
       if (sps != null && pps != null) {
-        oldSps = forceBt709Color ? spsColorPatcher.patchSpsNalColorToBt709(sps.duplicate(), false) : sps.duplicate();
+        oldSps = patchSpsColour(sps.duplicate(), false);
         oldPps = pps.duplicate();
         oldVps = null;
         getVideoData.onVideoInfo(oldSps, oldPps, oldVps);

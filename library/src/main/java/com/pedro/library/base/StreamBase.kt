@@ -39,6 +39,7 @@ import com.pedro.encoder.audio.GetAudioData
 import com.pedro.encoder.input.audio.GetMicrophoneData
 import com.pedro.encoder.input.sources.audio.AudioSource
 import com.pedro.encoder.input.sources.audio.NoAudioSource
+import com.pedro.encoder.input.sources.video.Camera2Source
 import com.pedro.encoder.input.sources.video.NoVideoSource
 import com.pedro.encoder.input.sources.video.VideoSource
 import com.pedro.encoder.utils.CodecUtil
@@ -106,6 +107,25 @@ abstract class StreamBase(
   private var configuredWidth = 0
   private var configuredHeight = 0
   private var encoderErrorCallback: CodecErrorCallback? = null
+  /**
+   * [[topic:hdr-hlg10]] True after prepareVideo(..., hdr = true): HLG10 in HEVC Main10, camera →
+   * MediaCodec input surface DIRECTLY (no OpenGL — the GL chain is 8-bit). While it is on:
+   *  - GL filters, overlays, getGlInterface() effects, setOrientation, forceFpsLimit's GL limiter,
+   *    stream/preview flips and the CFR gap fill (GL views) do NOT apply to the stream;
+   *  - frames are in the sensor orientation (rotation 0 landscape), not rotated by GL;
+   *  - the preview is a second camera output in HLG10 at the encode size (the system tone-maps it
+   *    on SDR panels); a SurfaceView/TextureView preview is resized to the encode size;
+   *  - starting/stopping the stream or preview, and resetVideoEncoder, re-open the camera session
+   *    (a short gap) because a Camera2 session's outputs are fixed;
+   *  - changeVideoSizeOnFly is refused (returns false), and changeVideoSource must stay a
+   *    Camera2Source;
+   *  - only Camera2Source, H.265, API 33+, a camera advertising HLG10, and no separate record
+   *    resolution; prepareVideo throws IllegalArgumentException otherwise.
+   * The encoded-NAL path (videoDataTransformer / SEI, getVideoPtsBaseUs) is identical in both modes.
+   */
+  var isHdr = false
+    private set
+  private var hdrPreviewSurface: Surface? = null
   private val previewCallback = PreviewCallback(
     onCreated = { surface, width, height -> if (!isOnPreview) startPreview(surface, width, height) },
     onChanged = { width, height -> getGlInterface().setPreviewResolution(width, height) },
@@ -128,7 +148,8 @@ abstract class StreamBase(
   fun prepareVideo(
     width: Int, height: Int, bitrate: Int, fps: Int = 30, iFrameInterval: Int = 2,
     rotation: Int = 0, profile: Int = -1, level: Int = -1,
-    recordWidth: Int = 0, recordHeight: Int = 0, recordBitrate: Int = bitrate
+    recordWidth: Int = 0, recordHeight: Int = 0, recordBitrate: Int = bitrate,
+    hdr: Boolean = false
   ): Boolean {
     if (isStreaming || isRecording || isOnPreview) {
       throw IllegalStateException("Stream, record and preview must be stopped before prepareVideo")
@@ -140,6 +161,17 @@ abstract class StreamBase(
       }
       differentRecordResolution = true
     }
+    if (hdr) {
+      HdrRequirements.check(
+        apiLevel = Build.VERSION.SDK_INT,
+        isCamera2Source = videoSource is Camera2Source,
+        hlg10Camera = (videoSource as? Camera2Source)?.isHlg10Supported() == true,
+        mime = videoEncoder.type,
+        differentRecordResolution = differentRecordResolution,
+      )?.let { throw IllegalArgumentException(it) }
+    }
+    isHdr = hdr
+    videoEncoder.setHdrHlg10(hdr)
     val videoResult = videoSource.init(max(width, recordWidth), max(height, recordHeight), fps, rotation)
     if (videoResult) {
       configuredWidth = width
@@ -280,6 +312,7 @@ abstract class StreamBase(
    * @return true if the stream encoder was restarted at the new size
    */
   fun changeVideoSizeOnFly(width: Int, height: Int): Boolean {
+    if (isHdr) return false // [[topic:hdr-hlg10]] camera output size is fixed to the encode size
     if (!isStreaming && !isRecording) return false
     if (isRecording && !differentRecordResolution) return false
     if (width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0) return false
@@ -412,6 +445,7 @@ abstract class StreamBase(
       previewCallback.setTextureView(textureView)
       if (textureView.isAvailable && !isOnPreview) startPreview(textureView)
     } else {
+      if (isHdr) textureView.surfaceTexture?.setDefaultBufferSize(videoEncoder.width, videoEncoder.height)
       startPreview(Surface(textureView.surfaceTexture), textureView.width, textureView.height)
     }
   }
@@ -422,6 +456,8 @@ abstract class StreamBase(
    */
   @JvmOverloads
   fun startPreview(surfaceView: SurfaceView, autoHandle: Boolean = false) {
+    // [[topic:hdr-hlg10]] The camera renders into the preview directly: size its buffers to the encode size.
+    if (isHdr) surfaceView.holder.setFixedSize(videoEncoder.width, videoEncoder.height)
     if (autoHandle) {
       previewCallback.setSurfaceView(surfaceView)
       if (surfaceView.holder.surface.isValid && !isOnPreview) startPreview(surfaceView)
@@ -446,6 +482,11 @@ abstract class StreamBase(
     if (!surface.isValid) throw IllegalArgumentException("Make sure the Surface is valid")
     if (isOnPreview) throw IllegalStateException("Preview already started, stopPreview before startPreview again")
     isOnPreview = true
+    if (isHdr) {
+      hdrPreviewSurface = surface
+      refreshHdrOutputs()
+      return
+    }
     if (!glInterface.isRunning) glInterface.start()
     if (!videoSource.isRunning()) {
       videoSource.start(glInterface.surfaceTexture)
@@ -461,6 +502,12 @@ abstract class StreamBase(
   @JvmOverloads
   fun stopPreview(removeCallbacks: Boolean = false) {
     isOnPreview = false
+    if (isHdr) {
+      hdrPreviewSurface = null
+      refreshHdrOutputs()
+      if (removeCallbacks) previewCallback.removeCallbacks()
+      return
+    }
     if (!isStreaming && !isRecording) videoSource.stop()
     glInterface.deAttachPreview()
     if (!isStreaming && !isRecording) glInterface.stop()
@@ -499,6 +546,10 @@ abstract class StreamBase(
    */
   @Throws(IllegalArgumentException::class)
   fun changeVideoSource(source: VideoSource) {
+    // [[topic:hdr-hlg10]] HDR renders camera → codec directly; only another Camera2Source can do that.
+    if (isHdr && source !is Camera2Source) {
+      throw IllegalArgumentException("HDR mode needs a Camera2Source; prepareVideo without hdr first")
+    }
     val wasRunning = videoSource.isRunning()
     val wasCreated = videoSource.created
     if (wasCreated) {
@@ -514,6 +565,11 @@ abstract class StreamBase(
     videoSource.stop()
     videoSource.release()
     glInterface.surfaceTexture.tryClear()
+    if (isHdr) {
+      videoSource = source
+      refreshHdrOutputs()
+      return
+    }
     if (wasRunning) source.start(glInterface.surfaceTexture)
     glInterface.setOrientationConfig(source.getOrientationConfig())
     videoSource = source
@@ -611,7 +667,30 @@ abstract class StreamBase(
 
   protected fun getVideoFps() = videoEncoder.fps
 
+  /**
+   * [[topic:hdr-hlg10]] Point the direct HLG10 camera session at what needs frames now: the preview
+   * (if on) and the encoder input surface (if streaming or recording). None → camera stopped.
+   */
+  private fun refreshHdrOutputs(includeEncoder: Boolean = isStreaming || isRecording) {
+    val source = videoSource as? Camera2Source ?: return
+    val surfaces = HdrRequirements.outputs(
+      preview = hdrPreviewSurface,
+      encoder = videoEncoder.inputSurface,
+      includeEncoder = includeEncoder,
+    )
+    if (surfaces.isEmpty()) source.stop()
+    else source.startDirect(surfaces, HdrRequirements.HLG10_PROFILE)
+  }
+
   private fun startSources() {
+    if (isHdr) {
+      audioSource.start(getMicrophoneData)
+      val startTs = TimeUtils.getCurrentTimeMicro()
+      videoEncoder.start(startTs)
+      audioEncoder.start(startTs)
+      refreshHdrOutputs(includeEncoder = true)
+      return
+    }
     if (!glInterface.isRunning) glInterface.start()
     if (!videoSource.isRunning()) {
       videoSource.start(glInterface.surfaceTexture)
@@ -626,6 +705,15 @@ abstract class StreamBase(
   }
 
   private fun stopSources() {
+    if (isHdr) {
+      // Detach the camera from the encoder surface BEFORE the codec stops/releases it.
+      refreshHdrOutputs(includeEncoder = false)
+      audioSource.stop()
+      videoEncoder.stop()
+      audioEncoder.stop()
+      if (!isRecording) recordController.resetFormats()
+      return
+    }
     if (!isOnPreview) videoSource.stop()
     audioSource.stop()
     glInterface.removeMediaCodecSurface()
@@ -674,6 +762,13 @@ abstract class StreamBase(
    * draw already queued for the old surface.
    */
   private fun resetStreamVideoEncoder(glWidth: Int = 0, glHeight: Int = 0, reset: () -> Boolean): Boolean {
+    if (isHdr) {
+      // The old input surface dies in reset(): move the camera off it first, then onto the new one.
+      refreshHdrOutputs(includeEncoder = false)
+      val ok = reset()
+      refreshHdrOutputs()
+      return ok
+    }
     if (glWidth > 0 && glHeight > 0) glInterface.removeMediaCodecSurface(glWidth, glHeight)
     else glInterface.removeMediaCodecSurface()
     if (!reset()) return false
